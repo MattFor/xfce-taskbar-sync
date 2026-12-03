@@ -1,0 +1,97 @@
+#!/bin/sh
+
+# Install xfce-taskbar-sync for the current user.
+#
+#   ./install                 install xfce4-tasklist-build into ~/.local/bin
+#   ./install --build         also build and install the patched tasklist plugin
+#   ./install --all           install, build the plugin, and restart xfce4-panel
+#   ./install --dry-run       print what would happen with no changes
+
+set -eu
+
+SRC="$(cd "$(dirname "$0")" && pwd)"
+BIN="$HOME/.local/bin"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/xfce-taskbar-sync"
+STAMP="$(date +%Y%m%d%H%M%S)"
+
+SCRIPTS="xfce4-tasklist-build"
+
+DO_BUILD=0
+DO_RESTART=0
+DRY=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --build) DO_BUILD=1 ;;
+        --all)
+            DO_BUILD=1
+            DO_RESTART=1
+            ;;
+        --dry-run | -n) DRY=1 ;;
+        --help | -h)
+            sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "install: unknown option $arg (try --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+say() { printf '%s\n' "$*"; }
+run() {
+    if [ "$DRY" = 1 ]; then
+        printf '  would run: %s\n' "$*"
+    else
+        "$@"
+    fi
+}
+
+backup() {
+    [ -e "$1" ] || return 0
+    cmp -s "$1" "$2" 2>/dev/null && return 0
+    dest="$STATE/$STAMP/$(basename "$1")"
+    say "  backing up $1 -> $dest"
+    run mkdir -p "$(dirname "$dest")"
+    run cp -p "$1" "$dest"
+}
+
+missing=""
+for tool in bash gcc pkg-config curl patch tar; do
+    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+[ -n "$missing" ] && say "WARNING: not found on PATH:$missing"
+
+say "Installing scripts into $BIN"
+run mkdir -p "$BIN"
+for s in $SCRIPTS; do
+    [ -f "$SRC/$s" ] || {
+        say "  MISSING in repo: $s"
+        continue
+    }
+    backup "$BIN/$s" "$SRC/$s"
+    run cp "$SRC/$s" "$BIN/$s"
+    run chmod +x "$BIN/$s"
+    say "  $s"
+done
+
+case ":$PATH:" in
+    *":$BIN:"*) ;;
+    *)
+        say "NOTE: $BIN is not on PATH. Add it to your shell profile."
+        ;;
+esac
+
+if [ "$DO_BUILD" = 1 ]; then
+    if [ "$DO_RESTART" = 1 ]; then
+        say "Building patched tasklist plugin and restarting xfce4-panel"
+        run "$BIN/xfce4-tasklist-build" --restart
+    else
+        say "Building patched tasklist plugin"
+        run "$BIN/xfce4-tasklist-build"
+    fi
+else
+    say "Plugin NOT built yet. Build and load it with:"
+    say "  xfce4-tasklist-build --restart"
+fi

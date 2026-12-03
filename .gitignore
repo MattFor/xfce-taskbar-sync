@@ -1,0 +1,9 @@
+.idea/
+.vscode/
+*.swp
+*~
+
+*.bak-*
+*.prev
+
+_documentation

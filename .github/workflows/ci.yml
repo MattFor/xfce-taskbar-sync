@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tooling
+        run: |
+          curl -fsSL -o shfmt https://github.com/mvdan/sh/releases/download/v3.14.0/shfmt_v3.14.0_linux_amd64
+          sudo install shfmt /usr/local/bin/
+
+      - name: Shell
+        run: |
+          sh -n install
+          bash -n xfce4-tasklist-build
+          shellcheck install xfce4-tasklist-build
+          shfmt -d -i 4 -ci -bn install xfce4-tasklist-build
+
+      - name: Prettier
+        run: npx --yes prettier@3.9.6 --check .
+
+      - name: CLI and installer smoke test
+        run: |
+          ./install --help >/dev/null
+          ./install --dry-run --all >/dev/null
+          ./xfce4-tasklist-build --help >/dev/null
+          ./xfce4-tasklist-build --patch | grep -q '^--- a/plugins/tasklist/tasklist-widget.c$'
+          tmp=$(mktemp -d)
+          HOME="$tmp" ./install
+          test -x "$tmp/.local/bin/xfce4-tasklist-build"
+          HOME="$tmp" "$tmp/.local/bin/xfce4-tasklist-build" --help >/dev/null
+          rm -rf "$tmp"

@@ -1,0 +1,723 @@
+#!/usr/bin/env bash
+
+# Build xfce4-panel's tasklist plugin with live multi-panel DND order sync into ~/.local.
+#
+#   xfce4-tasklist-build              build and install for the installed xfce4-panel, unless current
+#   xfce4-tasklist-build --force      rebuild even when already current
+#   xfce4-tasklist-build --restart    restart xfce4-panel after installing
+#   xfce4-tasklist-build --patch      print the patch
+#   xfce4-tasklist-build --uninstall  remove the user override so stock libtasklist.so is used
+#   xfce4-tasklist-build --tarball-dir DIR  read cached source tarballs from DIR before downloading
+#
+# Stock xfce4-panel gives each panel's Window Buttons (tasklist) widget its own private DND order,
+# so dragging a window button on one monitor leaves every other panel in the old order. This patch
+# keeps one shared DND order across every tasklist instance in xfce4-panel, mirrors reorders across
+# all panels on the same frame, allows cross-panel drags, and persists the order across panel
+# restarts via _XFCE_TASKLIST_DND_ORDER on X11.
+#
+# xfce4-panel loads $XDG_DATA_HOME/xfce4/panel/plugins (and its matching libdir) before /usr, so no
+# root access is needed. Needs curl, patch, gcc, pkg-config, and xfce4-panel development headers
+# (plus libxfce4windowing headers, or its source tarball fetched automatically when absent).
+
+set -euo pipefail
+
+patch_text() {
+    cat <<'PATCH'
+--- a/plugins/tasklist/tasklist-widget.c
++++ b/plugins/tasklist/tasklist-widget.c
+@@ -31,6 +31,7 @@
+ #include <libxfce4windowingui/libxfce4windowingui.h>
+ 
+ #ifdef ENABLE_X11
++#include <X11/Xatom.h>
+ #include <X11/Xlib.h>
+ #include <X11/extensions/shape.h>
+ #include <libxfce4windowing/xfw-x11.h>
+@@ -311,6 +312,18 @@
+   { "application/x-wnck-window-id", 0, 0 }
+ };
+ 
++/* Shared DND order across every XfceTasklist instance in this xfce4-panel process. */
++static GSList *tasklist_instances = NULL;
++static GList *shared_dnd_order = NULL;
++#ifdef ENABLE_X11
++static GArray *restored_dnd_xids = NULL;
++static gboolean restored_dnd_loaded = FALSE;
++static guint restored_dnd_clear_id = 0;
++
++static void
++xfce_tasklist_shared_order_load_x11 (GdkDisplay *display);
++#endif
++
+ 
+ 
+ static void
+@@ -728,6 +741,8 @@
+   tasklist->sort_order = XFCE_TASKLIST_SORT_ORDER_DEFAULT;
+   tasklist->menu_max_width_chars = DEFAULT_MENU_MAX_WIDTH_CHARS;
+ 
++  tasklist_instances = g_slist_prepend (tasklist_instances, tasklist);
++
+   /* add style class for the tasklist widget */
+   context = gtk_widget_get_style_context (GTK_WIDGET (tasklist));
+   gtk_style_context_add_class (context, "tasklist");
+@@ -884,7 +899,15 @@
+       if (tasklist->sort_order != sort_order)
+         {
+           tasklist->sort_order = sort_order;
+-          xfce_tasklist_sort (tasklist, TRUE);
++          if (sort_order == XFCE_TASKLIST_SORT_ORDER_DND)
++            {
++              tasklist->windows = g_list_sort_with_data (tasklist->windows,
++                                                         xfce_tasklist_button_compare,
++                                                         tasklist);
++              gtk_widget_queue_resize (GTK_WIDGET (tasklist));
++            }
++          else
++            xfce_tasklist_sort (tasklist, TRUE);
+         }
+       break;
+ 
+@@ -926,6 +949,8 @@
+   panel_return_if_fail (tasklist->skipped_windows == NULL);
+   panel_return_if_fail (tasklist->screen == NULL);
+ 
++  tasklist_instances = g_slist_remove (tasklist_instances, tasklist);
++
+   /* stop pending timeouts */
+   if (tasklist->update_icon_geometries_id != 0)
+     g_source_remove (tasklist->update_icon_geometries_id);
+@@ -1723,6 +1748,9 @@
+ 
+   /* set the display and screen */
+   tasklist->display = gtk_widget_get_display (GTK_WIDGET (tasklist));
++#ifdef ENABLE_X11
++  xfce_tasklist_shared_order_load_x11 (tasklist->display);
++#endif
+   tasklist->screen = xfw_screen_get_default ();
+   manager = xfw_screen_get_workspace_manager (tasklist->screen);
+ 
+@@ -2275,7 +2303,7 @@
+   /* don't respond to dragging our own children or panel plugins */
+   dnd_widget = gtk_drag_get_source_widget (context);
+   if (dnd_widget == NULL
+-      || (gtk_widget_get_parent (dnd_widget) != GTK_WIDGET (child->tasklist)
++      || (!XFCE_IS_TASKLIST (gtk_widget_get_parent (dnd_widget))
+           && !XFCE_IS_PANEL_PLUGIN (dnd_widget)))
+     {
+       child->motion_timestamp = timestamp;
+@@ -2640,6 +2668,215 @@
+ 
+ 
+ 
++static void
++xfce_tasklist_shared_order_window_disposed (gpointer data,
++                                            GObject *where_the_object_was)
++{
++  shared_dnd_order = g_list_remove (shared_dnd_order, where_the_object_was);
++}
++
++
++
++#ifdef ENABLE_X11
++static gboolean
++xfce_tasklist_shared_order_clear_restored_idle (gpointer data)
++{
++  restored_dnd_clear_id = 0;
++  g_clear_pointer (&restored_dnd_xids, g_array_unref);
++  return G_SOURCE_REMOVE;
++}
++
++
++
++static void
++xfce_tasklist_shared_order_load_x11 (GdkDisplay *display)
++{
++  Display *dpy;
++  Atom prop, actual_type;
++  int actual_format;
++  unsigned long nitems, bytes_after;
++  unsigned char *data = NULL;
++
++  if (restored_dnd_loaded || display == NULL || xfw_windowing_get () != XFW_WINDOWING_X11)
++    return;
++
++  restored_dnd_loaded = TRUE;
++  dpy = GDK_DISPLAY_XDISPLAY (display);
++  prop = XInternAtom (dpy, "_XFCE_TASKLIST_DND_ORDER", False);
++  if (prop == None)
++    return;
++
++  if (XGetWindowProperty (dpy, DefaultRootWindow (dpy), prop, 0, 4096, False,
++                          XA_WINDOW, &actual_type, &actual_format,
++                          &nitems, &bytes_after, &data) == Success
++      && data != NULL)
++    {
++      if (actual_type == XA_WINDOW && actual_format == 32 && nitems > 0)
++        {
++          const unsigned long *xids = (const unsigned long *) (const void *) data;
++          restored_dnd_xids = g_array_sized_new (FALSE, FALSE, sizeof (gulong), nitems);
++          for (unsigned long i = 0; i < nitems; i++)
++            {
++              gulong wid = xids[i];
++              g_array_append_val (restored_dnd_xids, wid);
++            }
++          /* Drop the startup snapshot after all initial panels attach so reused XIDs append normally. */
++          restored_dnd_clear_id = g_idle_add_full (G_PRIORITY_LOW,
++                                                   xfce_tasklist_shared_order_clear_restored_idle,
++                                                   NULL, NULL);
++        }
++      XFree (data);
++    }
++}
++
++
++
++static gint
++xfce_tasklist_restored_xid_index (XfwWindow *window)
++{
++  gulong wid;
++
++  if (restored_dnd_xids == NULL || window == NULL || xfw_windowing_get () != XFW_WINDOWING_X11)
++    return -1;
++
++  wid = xfw_window_x11_get_xid (window);
++  for (guint i = 0; i < restored_dnd_xids->len; i++)
++    {
++      if (g_array_index (restored_dnd_xids, gulong, i) == wid)
++        return (gint) i;
++    }
++
++  return -1;
++}
++
++
++
++static void
++xfce_tasklist_shared_order_save_x11 (XfceTasklist *origin)
++{
++  GdkDisplay *display = origin != NULL ? origin->display : NULL;
++  Display *dpy;
++  Atom prop;
++  GArray *xids;
++
++  if (display == NULL || xfw_windowing_get () != XFW_WINDOWING_X11)
++    return;
++
++  dpy = GDK_DISPLAY_XDISPLAY (display);
++  prop = XInternAtom (dpy, "_XFCE_TASKLIST_DND_ORDER", False);
++  if (prop == None)
++    return;
++
++  xids = g_array_new (FALSE, FALSE, sizeof (unsigned long));
++  for (GList *li = shared_dnd_order; li != NULL; li = li->next)
++    {
++      XfwWindow *win = li->data;
++      if (XFW_IS_WINDOW (win))
++        {
++          unsigned long wid = xfw_window_x11_get_xid (win);
++          g_array_append_val (xids, wid);
++        }
++    }
++
++  if (xids->len > 0)
++    XChangeProperty (dpy, DefaultRootWindow (dpy), prop, XA_WINDOW, 32,
++                     PropModeReplace, (const unsigned char *) xids->data, (int) xids->len);
++  else
++    XDeleteProperty (dpy, DefaultRootWindow (dpy), prop);
++
++  g_array_free (xids, TRUE);
++}
++#endif
++
++
++
++static void
++xfce_tasklist_shared_order_add (XfwWindow *window)
++{
++  if (window == NULL || g_list_find (shared_dnd_order, window) != NULL)
++    return;
++
++  g_object_weak_ref (G_OBJECT (window), xfce_tasklist_shared_order_window_disposed, NULL);
++
++#ifdef ENABLE_X11
++  if (restored_dnd_xids != NULL)
++    {
++      gint my_idx = xfce_tasklist_restored_xid_index (window);
++      if (my_idx >= 0)
++        {
++          for (GList *li = shared_dnd_order; li != NULL; li = li->next)
++            {
++              gint other_idx = xfce_tasklist_restored_xid_index (li->data);
++              if (other_idx < 0 || other_idx > my_idx)
++                {
++                  shared_dnd_order = g_list_insert_before (shared_dnd_order, li, window);
++                  return;
++                }
++            }
++        }
++    }
++#endif
++
++  shared_dnd_order = g_list_append (shared_dnd_order, window);
++}
++
++
++
++static gint
++xfce_tasklist_dnd_rank (const XfceTasklistChild *child)
++{
++  if (child->window != NULL)
++    {
++      gint idx = g_list_index (shared_dnd_order, child->window);
++      if (idx >= 0)
++        return idx;
++    }
++  else if (child->type == CHILD_TYPE_GROUP && child->windows != NULL)
++    {
++      gint best = G_MAXINT;
++      for (GSList *lp = child->windows; lp != NULL; lp = lp->next)
++        {
++          const XfceTasklistChild *member = lp->data;
++          if (member->window != NULL)
++            {
++              gint idx = g_list_index (shared_dnd_order, member->window);
++              if (idx >= 0 && idx < best)
++                best = idx;
++            }
++        }
++      if (best != G_MAXINT)
++        return best;
++    }
++
++  return G_MAXINT;
++}
++
++
++
++static void
++xfce_tasklist_sync_dnd_order (XfceTasklist *origin)
++{
++  for (GSList *lp = tasklist_instances; lp != NULL; lp = lp->next)
++    {
++      XfceTasklist *tl = XFCE_TASKLIST (lp->data);
++
++      if (tl->sort_order != XFCE_TASKLIST_SORT_ORDER_DND)
++        continue;
++
++      tl->windows = g_list_sort_with_data (tl->windows,
++                                           xfce_tasklist_button_compare,
++                                           tl);
++      gtk_widget_queue_resize (GTK_WIDGET (tl));
++      gtk_widget_queue_draw (GTK_WIDGET (tl));
++    }
++
++#ifdef ENABLE_X11
++  xfce_tasklist_shared_order_save_x11 (origin);
++#endif
++}
++
++
++
+ static gint
+ xfce_tasklist_button_compare (gconstpointer child_a,
+                               gconstpointer child_b,
+@@ -2656,9 +2893,15 @@
+   panel_return_val_if_fail (a->type == CHILD_TYPE_GROUP || XFW_IS_WINDOW (a->window), 0);
+   panel_return_val_if_fail (b->type == CHILD_TYPE_GROUP || XFW_IS_WINDOW (b->window), 0);
+ 
+-  /* just append to the list */
++  /* follow the shared manual DND order across all tasklists */
+   if (tasklist->sort_order == XFCE_TASKLIST_SORT_ORDER_DND)
+-    return a->unique_id - b->unique_id;
++    {
++      gint rank_a = xfce_tasklist_dnd_rank (a);
++      gint rank_b = xfce_tasklist_dnd_rank (b);
++      if (rank_a != rank_b)
++        return (rank_a > rank_b) - (rank_a < rank_b);
++      return (a->unique_id > b->unique_id) - (a->unique_id < b->unique_id);
++    }
+ 
+   if (tasklist->all_workspaces)
+     {
+@@ -3697,46 +3940,67 @@
+                                          guint drag_time,
+                                          XfceTasklistChild *child2)
+ {
+-  GList *li, *sibling;
++  GList *li, *source_link, *target_link, *insert_before;
+   gulong wid;
+-  XfceTasklistChild *child;
++  XfceTasklistChild *child = NULL;
+   XfceTasklist *tasklist = XFCE_TASKLIST (child2->tasklist);
+   GtkAllocation allocation;
++  gboolean after;
+ 
+   panel_return_if_fail (XFCE_IS_TASKLIST (tasklist));
+ 
+   if (tasklist->sort_order != XFCE_TASKLIST_SORT_ORDER_DND)
+     return;
+ 
+-  gtk_widget_get_allocation (button, &allocation);
+-
+-  sibling = g_list_find (tasklist->windows, child2);
+-  panel_return_if_fail (sibling != NULL);
++  if (child2->window == NULL
++      || gtk_selection_data_get_length (selection_data) != sizeof (gulong))
++    return;
+ 
+-  if ((xfce_tasklist_horizontal (tasklist) && x >= allocation.width / 2)
+-      || (!xfce_tasklist_horizontal (tasklist) && y >= allocation.height / 2))
+-    sibling = g_list_next (sibling);
++  gtk_widget_get_allocation (button, &allocation);
++  after = (xfce_tasklist_horizontal (tasklist) && x >= allocation.width / 2)
++          || (!xfce_tasklist_horizontal (tasklist) && y >= allocation.height / 2);
+ 
+-  wid = *((gulong *) (gpointer) gtk_selection_data_get_data (selection_data));
++  wid = *((const gulong *) (gconstpointer) gtk_selection_data_get_data (selection_data));
+   for (li = tasklist->windows; li != NULL; li = li->next)
+     {
+-      child = li->data;
++      XfceTasklistChild *candidate = li->data;
+ 
+-      if (sibling != li /* drop on end previous button */
+-          && child != child2 /* drop on the same button */
+-          && g_list_next (li) != sibling /* drop start of next button */
+-          && child->window != NULL
+-          && tasklist_window_get_wid (child->window) == wid)
++      if (candidate->window != NULL
++          && tasklist_window_get_wid (candidate->window) == wid)
+         {
+-          /* swap items */
+-          tasklist->windows = g_list_delete_link (tasklist->windows, li);
+-          tasklist->windows = g_list_insert_before (tasklist->windows, sibling, child);
+-
+-          gtk_widget_queue_resize (GTK_WIDGET (tasklist));
+-
++          child = candidate;
+           break;
+         }
+     }
++
++  if (child == NULL || child == child2)
++    return;
++
++  xfce_tasklist_shared_order_add (child->window);
++  xfce_tasklist_shared_order_add (child2->window);
++
++  source_link = g_list_find (shared_dnd_order, child->window);
++  target_link = g_list_find (shared_dnd_order, child2->window);
++  if (source_link == NULL || target_link == NULL)
++    return;
++
++  insert_before = after ? g_list_next (target_link) : target_link;
++  if (source_link == insert_before || g_list_next (source_link) == insert_before)
++    return;
++
++#ifdef ENABLE_X11
++  if (restored_dnd_clear_id != 0)
++    {
++      g_source_remove (restored_dnd_clear_id);
++      restored_dnd_clear_id = 0;
++    }
++  g_clear_pointer (&restored_dnd_xids, g_array_unref);
++#endif
++
++  shared_dnd_order = g_list_delete_link (shared_dnd_order, source_link);
++  shared_dnd_order = g_list_insert_before (shared_dnd_order, insert_before, child->window);
++
++  xfce_tasklist_sync_dnd_order (tasklist);
+ }
+ 
+ 
+@@ -3761,6 +4025,8 @@
+   child->app = xfw_window_get_application (window);
+   child->unique_id = unique_id_counter++;
+ 
++  xfce_tasklist_shared_order_add (window);
++
+   /* drag and drop to the pager */
+   gtk_drag_source_set (child->button, GDK_BUTTON1_MASK,
+                        source_targets, G_N_ELEMENTS (source_targets),
+PATCH
+}
+
+# Resolve an installed upstream version across Void, Arch, Debian/Ubuntu, and Fedora/openSUSE.
+pkg_ver() {
+    local pkg raw
+    for pkg in "$@"; do
+        if command -v xbps-query >/dev/null 2>&1; then
+            raw=$(xbps-query -p pkgver "$pkg" 2>/dev/null || true)
+            if [ -n "$raw" ]; then
+                raw=${raw#"$pkg"-}
+                printf '%s\n' "${raw%_*}"
+                return 0
+            fi
+        fi
+        if command -v pacman >/dev/null 2>&1; then
+            raw=$(pacman -Q "$pkg" 2>/dev/null | awk '{print $2}' || true)
+            if [ -n "$raw" ]; then
+                raw=${raw#*:}
+                printf '%s\n' "${raw%-*}"
+                return 0
+            fi
+        fi
+        if command -v dpkg-query >/dev/null 2>&1; then
+            raw=$(dpkg-query -W -f='${Version}\n' "$pkg" 2>/dev/null || true)
+            if [ -n "$raw" ]; then
+                raw=${raw#*:}
+                printf '%s\n' "${raw%-*}"
+                return 0
+            fi
+        fi
+        if command -v rpm >/dev/null 2>&1; then
+            raw=$(rpm -q --qf '%{VERSION}\n' "$pkg" 2>/dev/null || true)
+            if [ -n "$raw" ] && [ "${raw#package }" = "$raw" ]; then
+                printf '%s\n' "$raw"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+find_shared_lib() {
+    local soname=$1 dir p
+    for dir in "$panel_libdir" /usr/lib64 /usr/lib; do
+        [ -n "$dir" ] && [ -e "$dir/$soname" ] && {
+            printf '%s\n' "$dir/$soname"
+            return 0
+        }
+    done
+    if command -v ldconfig >/dev/null 2>&1; then
+        p=$(ldconfig -p 2>/dev/null | awk -v s="$soname" '$1 == s { print $NF; exit }')
+        [ -n "$p" ] && [ -e "$p" ] && {
+            printf '%s\n' "$p"
+            return 0
+        }
+    fi
+    return 1
+}
+
+fetch_xfce_tarball() {
+    local pkg=$1 ver=$2 dest_dir=$3
+    local series=${ver%.*}
+    local ext url out
+    for ext in tar.bz2 tar.xz; do
+        out="$dest_dir/$pkg-$ver.$ext"
+        if [ -n "$tarball_dir" ] && [ -f "$tarball_dir/$pkg-$ver.$ext" ]; then
+            cp "$tarball_dir/$pkg-$ver.$ext" "$out"
+            printf '%s\n' "$out"
+            return 0
+        fi
+        url="https://archive.xfce.org/src/xfce/$pkg/$series/$pkg-$ver.$ext"
+        if curl -fsSL -o "$out" "$url" 2>/dev/null; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+        rm -f "$out"
+    done
+    echo "xfce4-tasklist-build: could not download $pkg-$ver from archive.xfce.org" >&2
+    return 1
+}
+
+self=$(readlink -f "$0")
+force=0
+restart=0
+uninstall=0
+tarball_dir=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --force) force=1 ;;
+        --restart) restart=1 ;;
+        --uninstall) uninstall=1 ;;
+        --patch)
+            patch_text
+            exit 0
+            ;;
+        --tarball-dir)
+            shift
+            [ $# -gt 0 ] || {
+                echo "xfce4-tasklist-build: --tarball-dir requires a path" >&2
+                exit 2
+            }
+            tarball_dir=$1
+            ;;
+        --help | -h)
+            sed -n '3,/^$/p' "$self" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "xfce4-tasklist-build: unknown option $1 (try --help)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+# Match xfce4-panel's panel-module-factory.c prefix/libdir derivation from XDG_DATA_HOME.
+panel_prefix=$(pkg-config --variable=prefix libxfce4panel-2.0 2>/dev/null || true)
+panel_libdir=$(pkg-config --variable=libdir libxfce4panel-2.0 2>/dev/null || true)
+panel_datadir=$(pkg-config --variable=datarootdir libxfce4panel-2.0 2>/dev/null || true)
+panel_localedir=$(pkg-config --variable=localedir libxfce4panel-2.0 2>/dev/null || true)
+
+[ -n "$panel_prefix" ] || panel_prefix=/usr
+[ -n "$panel_libdir" ] || panel_libdir=/usr/lib64
+[ -n "$panel_datadir" ] || panel_datadir=/usr/share
+[ -n "$panel_localedir" ] || panel_localedir="$panel_datadir/locale"
+
+datadir_suffix=${panel_datadir#"$panel_prefix"}
+libdir_suffix=${panel_libdir#"$panel_prefix"}
+user_datadir=${XDG_DATA_HOME:-"$HOME/.local/share"}
+user_prefix=${user_datadir%"$datadir_suffix"}
+
+mod_dir="${user_prefix}${libdir_suffix}/xfce4/panel/plugins"
+desktop_dir="${user_datadir}/xfce4/panel/plugins"
+so_path="$mod_dir/libtasklist.so"
+desktop_path="$desktop_dir/tasklist.desktop"
+stamp_path="$mod_dir/libtasklist.version"
+
+if [ "$uninstall" -eq 1 ]; then
+    rm -f "$so_path" "$desktop_path" "$stamp_path"
+    echo "xfce4-tasklist-build: removed user tasklist plugin override"
+    if [ "$restart" -eq 1 ] && pgrep -u "$(id -u)" -x xfce4-panel >/dev/null 2>&1; then
+        xfce4-panel -r
+    fi
+    exit 0
+fi
+
+panel_ver=$(pkg_ver xfce4-panel || pkg-config --modversion libxfce4panel-2.0 2>/dev/null || true)
+if [ -z "$panel_ver" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    panel_ver=$(xfce4-panel --version 2>/dev/null | awk 'NR==1 {print $2}' || true)
+fi
+[ -n "$panel_ver" ] || {
+    echo "xfce4-tasklist-build: xfce4-panel not found" >&2
+    exit 1
+}
+
+have_win_pc=0
+win_ver=""
+if pkg-config --exists libxfce4windowing-0 libxfce4windowingui-0 libxfce4windowing-x11-0 2>/dev/null; then
+    have_win_pc=1
+    win_ver=$(pkg-config --modversion libxfce4windowing-0)
+else
+    win_ver=$(pkg_ver libxfce4windowing libxfce4windowing-0-0 libxfce4windowing-0 || true)
+    [ -n "$win_ver" ] || {
+        echo "xfce4-tasklist-build: libxfce4windowing version not found (install its -devel/-dev package)" >&2
+        exit 1
+    }
+fi
+
+patch_hash=$(patch_text | sha256sum | cut -c1-12)
+stamp="$panel_ver+$win_ver+$patch_hash"
+
+if [ "$force" -eq 0 ] && [ -f "$so_path" ] && [ -f "$desktop_path" ] \
+    && [ "$(cat "$stamp_path" 2>/dev/null || true)" = "$stamp" ]; then
+    echo "xfce4-tasklist-build: libtasklist.so ($stamp) is already built"
+    exit 0
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+panel_tb=$(fetch_xfce_tarball xfce4-panel "$panel_ver" "$work")
+tar -xf "$panel_tb" -C "$work" \
+    "xfce4-panel-$panel_ver/plugins/tasklist" \
+    "xfce4-panel-$panel_ver/common"
+
+panel_src="$work/xfce4-panel-$panel_ver"
+patch_text | patch -d "$panel_src" -p1 --quiet
+
+extra_cflags=()
+extra_libs=()
+if [ "$have_win_pc" -eq 1 ]; then
+    read -ra extra_cflags <<<"$(pkg-config --cflags libxfce4windowing-0 libxfce4windowingui-0 libxfce4windowing-x11-0)"
+    read -ra extra_libs <<<"$(pkg-config --libs libxfce4windowing-0 libxfce4windowingui-0 libxfce4windowing-x11-0)"
+else
+    win_tb=$(fetch_xfce_tarball libxfce4windowing "$win_ver" "$work")
+    tar -xf "$win_tb" -C "$work" \
+        "libxfce4windowing-$win_ver/libxfce4windowing" \
+        "libxfce4windowing-$win_ver/libxfce4windowingui"
+    extra_cflags=("-I$work/libxfce4windowing-$win_ver")
+    win_so=$(find_shared_lib libxfce4windowing-0.so.0) || {
+        echo "xfce4-tasklist-build: libxfce4windowing-0.so.0 not found" >&2
+        exit 1
+    }
+    winui_so=$(find_shared_lib libxfce4windowingui-0.so.0) || {
+        echo "xfce4-tasklist-build: libxfce4windowingui-0.so.0 not found" >&2
+        exit 1
+    }
+    extra_libs=("$win_so" "$winui_so")
+fi
+
+pkgs=(
+    gtk+-3.0
+    gdk-x11-3.0
+    libxfce4panel-2.0
+    libxfce4ui-2
+    libxfce4util-1.0
+    libxfconf-0
+    x11
+    xext
+)
+defines=(
+    -DPACKAGE_NAME='"xfce4-panel"'
+    -DGETTEXT_PACKAGE='"xfce4-panel"'
+    -DPACKAGE_LOCALE_DIR="\"$panel_localedir\""
+    -DENABLE_X11=1
+    -DHAVE_MATH_H=1
+    -DG_LOG_DOMAIN='"libtasklist"'
+)
+if pkg-config --exists gdk-wayland-3.0 wayland-client 2>/dev/null; then
+    pkgs+=(gdk-wayland-3.0 wayland-client)
+    defines+=(-DENABLE_WAYLAND=1)
+    if pkg-config --exists gtk-layer-shell-0 2>/dev/null; then
+        pkgs+=(gtk-layer-shell-0)
+        defines+=(-DHAVE_GTK_LAYER_SHELL=1)
+    fi
+fi
+
+read -ra pc_cflags <<<"$(pkg-config --cflags "${pkgs[@]}")"
+read -ra pc_libs <<<"$(pkg-config --libs "${pkgs[@]}")"
+
+gcc -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+    -Werror=implicit-function-declaration -fvisibility=hidden \
+    "${defines[@]}" \
+    "${pc_cflags[@]}" \
+    -I"$panel_src" \
+    "${extra_cflags[@]}" \
+    "$panel_src/plugins/tasklist/tasklist.c" \
+    "$panel_src/plugins/tasklist/tasklist-widget.c" \
+    "$panel_src/common/panel-debug.c" \
+    "$panel_src/common/panel-utils.c" \
+    "$panel_src/common/panel-xfconf.c" \
+    "$panel_src/common/xfce4-panel-resources.c" \
+    -o "$work/libtasklist.so" \
+    "${pc_libs[@]}" \
+    "${extra_libs[@]}" \
+    -lm -Wl,-z,defs
+
+mkdir -p "$mod_dir" "$desktop_dir"
+# Atomic swap so a running xfce4-panel never SIGBUSes on an overwritten mapped .so.
+install -m755 "$work/libtasklist.so" "$so_path.tmp"
+mv -f "$so_path.tmp" "$so_path"
+
+sys_desktop="$panel_datadir/xfce4/panel/plugins/tasklist.desktop"
+[ -f "$sys_desktop" ] || {
+    echo "xfce4-tasklist-build: missing $sys_desktop" >&2
+    exit 1
+}
+install -m644 "$sys_desktop" "$desktop_path.tmp"
+mv -f "$desktop_path.tmp" "$desktop_path"
+
+printf '%s\n' "$stamp" >"$stamp_path.tmp"
+mv -f "$stamp_path.tmp" "$stamp_path"
+
+echo "xfce4-tasklist-build: installed libtasklist.so ($stamp) into $mod_dir"
+if [ "$restart" -eq 1 ] && pgrep -u "$(id -u)" -x xfce4-panel >/dev/null 2>&1; then
+    xfce4-panel -r
+    echo "xfce4-tasklist-build: restarted xfce4-panel"
+else
+    echo "xfce4-tasklist-build: run 'xfce4-panel -r' (or log out and in) to load it"
+fi
