@@ -6,6 +6,8 @@
 
 Sync XFCE taskbar drag-and-drop window order across every panel in real time.
 
+![Two XFCE panels whose taskbars show the same window order after one drag on the top panel](docs/images/synced-taskbars.png)
+
 ## Features
 
 - Reordering a window button on one panel updates every other panel on the same frame through a shared order inside `libtasklist.so`.
