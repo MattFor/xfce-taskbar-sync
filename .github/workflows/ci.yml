@@ -42,7 +42,7 @@ jobs:
           ./install --help >/dev/null
           ./install --dry-run --all >/dev/null
           ./xfce4-tasklist-build --help >/dev/null
-          ./xfce4-tasklist-build --patch | grep -q '^--- a/plugins/tasklist/tasklist-widget.c$'
+          grep -q '^--- a/plugins/tasklist/tasklist-widget.c$' <<<"$(./xfce4-tasklist-build --patch)"
           tmp=$(mktemp -d)
           HOME="$tmp" ./install
           test -x "$tmp/.local/bin/xfce4-tasklist-build"
