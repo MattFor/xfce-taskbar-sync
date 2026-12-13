@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `xfce4-tasklist-build` builder and embedded patch to sync drag-and-drop taskbar window order across every XFCE panel on the same frame.
-- Cross-panel drag-and-drop reordering between taskbars on different monitors.
-- X11 order persistence across `xfce4-panel -r` via `_XFCE_TASKLIST_DND_ORDER`.
-- POSIX `install` script with `--build`, `--all`, and `--dry-run`.
+- `xfce4-tasklist-build` builds a patched Window Buttons plugin. A drag on one panel's taskbar reorders every panel in the same frame.
+- Drag a window button between the taskbars of different monitors.
+- On X11, the order stays after `xfce4-panel -r` (`_XFCE_TASKLIST_DND_ORDER`).
+- POSIX `install` script with `--build`, `--all` and `--dry-run`.
