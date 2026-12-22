@@ -6,9 +6,7 @@
 
 Sync XFCE taskbar drag-and-drop window order across every panel in real time.
 
-![An XFCE desktop with a panel at the top and one at the bottom: both taskbars list Mousepad, Thunar, the image viewer and Terminal in the same order](docs/images/synced-taskbars.png)
-
-![Both taskbars while Mousepad is dragged to the front of the top one: on the drop, the bottom taskbar takes the same order in the same frame](docs/images/drag.gif)
+![Terminal is dragged to the front of the top taskbar, and the bottom one takes the same order at once; then a drag on the bottom taskbar puts it back on both](docs/images/drag.gif)
 
 ## Features
 
